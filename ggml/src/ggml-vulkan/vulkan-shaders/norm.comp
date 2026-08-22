@@ -1,0 +1,55 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+shared vec2 sumsh[BLOCK_SIZE / 32];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+
+    vec2 my_sum = vec2(0.0f, 0.0f);
+
+    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        const float xi = float(data_a[a_base + i0*p.nb00]);
+        my_sum.x += xi;
+        my_sum.y += xi * xi;
+    }
+
+    my_sum = subgroupAdd(my_sum);
+
+    const uint NumSubgroups = BLOCK_SIZE / gl_SubgroupSize;
+    if (gl_SubgroupInvocationID == 0) {
+        sumsh[gl_SubgroupID] = my_sum;
+    }
+    barrier();
+
+    if (gl_SubgroupID == 0) {
+        vec2 total_sum = (gl_SubgroupInvocationID < NumSubgroups) ? sumsh[gl_SubgroupInvocationID] : vec2(0.0f);
+        total_sum = subgroupAdd(total_sum);
+        if (gl_SubgroupInvocationID == 0) {
+            sumsh[0] = total_sum;
+        }
+    }
+    barrier();
+
+    const float mean = sumsh[0].x / p.ne00;
+    const float var = sumsh[0].y / p.ne00 - mean * mean;
+    const float inv_std = inversesqrt(var + p.param1);
+
+    [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+        data_d[d_base + i0*p.nb10] = D_TYPE((float(data_a[a_base + i0*p.nb00]) - mean) * inv_std);
+    }
+}
